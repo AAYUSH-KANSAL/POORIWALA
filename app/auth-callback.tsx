@@ -1,0 +1,379 @@
+import React, { useEffect, useState } from 'react';
+import {
+  View,
+  Text,
+  StyleSheet,
+  ActivityIndicator,
+  TouchableOpacity,
+  Dimensions,
+  StatusBar,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { useRouter } from 'expo-router';
+import * as Linking from 'expo-linking';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Colors, Radius, Spacing } from '../lib/theme';
+import { supabase } from '../lib/supabase';
+import { useAppStore } from '../lib/store';
+import { LinearGradient } from 'expo-linear-gradient';
+
+const { width } = Dimensions.get('window');
+
+// Extremely safe string-based URL parameter parser to parse both query (?) and hash (#) parameters
+const parseUrlParams = (urlStr: string) => {
+  const params: Record<string, string> = {};
+  if (!urlStr) return params;
+  
+  const separatorIndex = urlStr.indexOf('?');
+  const hashIndex = urlStr.indexOf('#');
+  
+  let queryString = '';
+  if (separatorIndex !== -1) {
+    queryString = urlStr.substring(separatorIndex + 1);
+  } else if (hashIndex !== -1) {
+    queryString = urlStr.substring(hashIndex + 1);
+  }
+  
+  if (!queryString) return params;
+  
+  const pairs = queryString.split('&');
+  for (const pair of pairs) {
+    const [key, value] = pair.split('=');
+    if (key) {
+      params[decodeURIComponent(key)] = value ? decodeURIComponent(value) : '';
+    }
+  }
+  return params;
+};
+
+export default function AuthCallback() {
+  const router = useRouter();
+  const setProfile = useAppStore((s) => s.setProfile);
+  const setSession = useAppStore((s) => s.setSession);
+  const setAuthInitialized = useAppStore((s) => s.setAuthInitialized);
+
+  const [loading, setLoading] = useState(true);
+  const [statusText, setStatusText] = useState('Verifying your email...');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const url = Linking.useURL();
+
+  const handleSessionHydration = async (session: any) => {
+    if (!session || !session.user) {
+      throw new Error('Invalid session payload received.');
+    }
+
+    const userId = session.user.id;
+    
+    // 1. Single-session enforcement (Generate token, save locally and sync in profiles table)
+    const newToken = `${userId}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    
+    const { error: profileUpdateError } = await supabase
+      .from('profiles')
+      .update({ 
+        session_token: newToken, 
+        last_login_at: new Date().toISOString() 
+      })
+      .eq('id', userId);
+
+    if (profileUpdateError) {
+      console.warn('[AuthCallback] Failed to sync session token in DB, but continuing...', profileUpdateError);
+    }
+    
+    await AsyncStorage.setItem('pooriwala_session_token', newToken);
+
+    // 2. Fetch user profile
+    const { data: profileData, error: profileFetchError } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('id', userId)
+      .single();
+
+    if (profileFetchError || !profileData) {
+      throw profileFetchError || new Error('Could not retrieve user profile details.');
+    }
+
+    // 3. Update global stores
+    setProfile(profileData);
+    await AsyncStorage.setItem('pooriwala_cached_profile', JSON.stringify(profileData));
+    setSession(session);
+    setAuthInitialized(true);
+
+    // 4. Redirect based on user role
+    if (profileData.role === 'admin') {
+      router.replace('/admin');
+    } else {
+      router.replace('/(tabs)');
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+
+    const processCallback = async (urlStr: string | null) => {
+      if (!urlStr) return;
+      console.log('[AuthCallback] Processing incoming URL:', urlStr);
+
+      try {
+        const parsedParams = parseUrlParams(urlStr);
+        console.log('[AuthCallback] Parsed URL parameters:', parsedParams);
+
+        if (parsedParams.error_description || parsedParams.error) {
+          throw new Error(parsedParams.error_description || parsedParams.error || 'Verification failed.');
+        }
+
+        // Case 1: PKCE flow (auth code in query parameters)
+        const code = parsedParams.code;
+        if (code) {
+          if (active) setStatusText('Exchanging authorization code...');
+          const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+          if (error) throw error;
+          if (data.session) {
+            await handleSessionHydration(data.session);
+            return;
+          }
+        }
+
+        // Case 2: Implicit Grant flow (tokens in hash/fragment)
+        const accessToken = parsedParams.access_token;
+        const refreshToken = parsedParams.refresh_token;
+        if (accessToken && refreshToken) {
+          if (active) setStatusText('Verifying security tokens...');
+          const { data, error } = await supabase.auth.setSession({
+            access_token: accessToken,
+            refresh_token: refreshToken,
+          });
+          if (error) throw error;
+          if (data.session) {
+            await handleSessionHydration(data.session);
+            return;
+          }
+        }
+
+        // Case 3: Fallback check if the session is already restored automatically
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session) {
+          await handleSessionHydration(session);
+          return;
+        }
+
+        throw new Error('No authentication code or security token found in the confirmation link.');
+      } catch (err: any) {
+        console.error('[AuthCallback] Error processing verification:', err);
+        if (active) {
+          setErrorMsg(err.message || 'An error occurred during verification.');
+          setLoading(false);
+        }
+      }
+    };
+
+    // Attempt processing the link
+    const run = async () => {
+      // 1. Try to get the initial URL (if app was launched from a cold start)
+      const initialUrl = await Linking.getInitialURL();
+      if (initialUrl && active) {
+        await processCallback(initialUrl);
+      } else if (url && active) {
+        // 2. Try the current link (from state listener)
+        await processCallback(url);
+      } else {
+        // If no link is available yet, wait a moment and check active session
+        setTimeout(async () => {
+          if (!active) return;
+          try {
+            const { data: { session } } = await supabase.auth.getSession();
+            if (session) {
+              await handleSessionHydration(session);
+            } else {
+              setErrorMsg('Waiting for verification details...');
+              setLoading(false);
+            }
+          } catch (e) {
+            setErrorMsg('Failed to establish verification session.');
+            setLoading(false);
+          }
+        }, 3000);
+      }
+    };
+
+    run();
+
+    return () => {
+      active = false;
+    };
+  }, [url]);
+
+  return (
+    <SafeAreaView style={styles.container}>
+      <StatusBar barStyle="dark-content" backgroundColor={Colors.background} />
+      
+      {/* Decorative gradient */}
+      <LinearGradient
+        colors={['rgba(255, 107, 53, 0.08)', 'rgba(255, 248, 245, 0)']}
+        style={styles.gradientDecor}
+        start={{ x: 0.5, y: 0 }}
+        end={{ x: 0.5, y: 1 }}
+      />
+
+      <View style={styles.content}>
+        {/* App Logo */}
+        <View style={styles.logoRow}>
+          <Text style={styles.logoIcon}>🫓</Text>
+          <Text style={styles.logoText}>PooriWala</Text>
+        </View>
+
+        {loading ? (
+          <View style={styles.loadingBox}>
+            <View style={styles.spinnerContainer}>
+              <ActivityIndicator size="large" color={Colors.primary} />
+            </View>
+            <Text style={styles.statusTitle}>Verifying Account</Text>
+            <Text style={styles.statusSubtitle}>{statusText}</Text>
+          </View>
+        ) : (
+          <View style={styles.errorBox}>
+            <View style={styles.errorIconContainer}>
+              <Text style={styles.errorIcon}>⚠️</Text>
+            </View>
+            <Text style={styles.errorTitle}>Verification Issue</Text>
+            <Text style={styles.errorSubtitle}>
+              {errorMsg || 'We were unable to verify your link. It might be expired or already used.'}
+            </Text>
+
+            <TouchableOpacity
+              style={styles.actionButton}
+              activeOpacity={0.9}
+              onPress={() => router.replace('/welcome')}
+            >
+              <Text style={styles.actionButtonText}>Back to Welcome Screen</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+      </View>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: Colors.background,
+  },
+  gradientDecor: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    height: 250,
+    zIndex: -1,
+  },
+  content: {
+    flex: 1,
+    paddingHorizontal: Spacing.xl,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  logoRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: Spacing.xxxxl,
+  },
+  logoIcon: {
+    fontSize: 32,
+    marginRight: Spacing.sm,
+  },
+  logoText: {
+    fontSize: 28,
+    fontWeight: '900',
+    color: Colors.primary,
+    letterSpacing: -0.5,
+  },
+  loadingBox: {
+    alignItems: 'center',
+    width: '100%',
+    paddingHorizontal: Spacing.xl,
+  },
+  spinnerContainer: {
+    width: 80,
+    height: 80,
+    borderRadius: Radius.xl,
+    backgroundColor: Colors.white,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: Spacing.xl,
+    shadowColor: Colors.primary,
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.12,
+    shadowRadius: 12,
+    elevation: 3,
+  },
+  statusTitle: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: Colors.primaryDark,
+    marginBottom: Spacing.sm,
+  },
+  statusSubtitle: {
+    fontSize: 15,
+    color: Colors.onSurfaceVariant,
+    textAlign: 'center',
+    lineHeight: 22,
+  },
+  errorBox: {
+    alignItems: 'center',
+    width: '100%',
+    backgroundColor: Colors.white,
+    borderRadius: Radius.xl,
+    padding: Spacing.xxl,
+    borderWidth: 1,
+    borderColor: Colors.surfaceContainer,
+    shadowColor: Colors.black,
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.06,
+    shadowRadius: 16,
+    elevation: 4,
+  },
+  errorIconContainer: {
+    width: 70,
+    height: 70,
+    borderRadius: 35,
+    backgroundColor: Colors.errorContainer,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: Spacing.xl,
+  },
+  errorIcon: {
+    fontSize: 32,
+  },
+  errorTitle: {
+    fontSize: 20,
+    fontWeight: '800',
+    color: Colors.error,
+    marginBottom: Spacing.sm,
+  },
+  errorSubtitle: {
+    fontSize: 14,
+    color: Colors.onSurfaceVariant,
+    textAlign: 'center',
+    lineHeight: 20,
+    marginBottom: Spacing.xxl,
+  },
+  actionButton: {
+    width: '100%',
+    height: 54,
+    backgroundColor: Colors.primary,
+    borderRadius: Radius.full,
+    justifyContent: 'center',
+    alignItems: 'center',
+    shadowColor: Colors.primary,
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.2,
+    shadowRadius: 12,
+    elevation: 3,
+  },
+  actionButtonText: {
+    color: Colors.white,
+    fontSize: 16,
+    fontWeight: '800',
+  },
+});

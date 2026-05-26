@@ -1,22 +1,24 @@
 {
   "expo": {
-    "name": "poorisabziwala",
-    "slug": "poorisabziwala",
+    "name": "PooriWala",
+    "slug": "pooriwala",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
-    "scheme": "poorisabziwala",
-    "userInterfaceStyle": "automatic",
+    "scheme": "pooriwala",
+    "userInterfaceStyle": "light",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.pooriwala.app"
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#FFF8F5",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
         "backgroundImage": "./assets/images/android-icon-background.png",
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
+      "package": "com.pooriwala.app",
       "predictiveBackGestureEnabled": false
     },
     "web": {
@@ -31,12 +33,21 @@
         {
           "image": "./assets/images/splash-icon.png",
           "resizeMode": "contain",
-          "backgroundColor": "#ffffff"
+          "backgroundColor": "#FFF8F5"
         }
-      ]
+      ],
+      "expo-font",
+      "expo-web-browser"
     ],
     "experiments": {
       "typedRoutes": true
-    }
+    },
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "e2fa2968-4a5b-4818-917a-8b7252b4f93d"
+      }
+    },
+    "owner": "sigma1234567880"
   }
 }
