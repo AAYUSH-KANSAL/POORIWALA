@@ -12,14 +12,15 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import * as Linking from 'expo-linking';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Colors, Radius, Spacing } from '../lib/theme';
-import { supabase } from '../lib/supabase';
-import { useAppStore } from '../lib/store';
+import { Colors, Radius, Spacing } from '../../lib/theme';
+import { supabase } from '../../lib/supabase';
+import { useAppStore } from '../../lib/store';
 import { LinearGradient } from 'expo-linear-gradient';
+import { activateUserSession } from '../../lib/auth-session';
 
 const { width } = Dimensions.get('window');
 
-// Extremely safe string-based URL parameter parser to parse both query (?) and hash (#) parameters
+// Safe string-based URL parameter parser to parse both query (?) and hash (#) parameters
 const parseUrlParams = (urlStr: string) => {
   const params: Record<string, string> = {};
   if (!urlStr) return params;
@@ -53,7 +54,7 @@ export default function AuthCallback() {
   const setAuthInitialized = useAppStore((s) => s.setAuthInitialized);
 
   const [loading, setLoading] = useState(true);
-  const [statusText, setStatusText] = useState('Verifying your email...');
+  const [statusText, setStatusText] = useState('Verifying your session...');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const url = Linking.useURL();
@@ -63,47 +64,49 @@ export default function AuthCallback() {
       throw new Error('Invalid session payload received.');
     }
 
-    const userId = session.user.id;
-    
-    // 1. Single-session enforcement (Generate token, save locally and sync in profiles table)
-    const newToken = `${userId}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    
-    const { error: profileUpdateError } = await supabase
-      .from('profiles')
-      .update({ 
-        session_token: newToken, 
-        last_login_at: new Date().toISOString() 
-      })
-      .eq('id', userId);
+    useAppStore.setState({ isPerformingLogin: true });
 
-    if (profileUpdateError) {
-      console.warn('[AuthCallback] Failed to sync session token in DB, but continuing...', profileUpdateError);
-    }
-    
-    await AsyncStorage.setItem('pooriwala_session_token', newToken);
+    try {
+      const newToken = `${session.user.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      await activateUserSession(session.user.id, newToken);
+      await AsyncStorage.setItem('pooriwala_session_token', newToken);
 
-    // 2. Fetch user profile
-    const { data: profileData, error: profileFetchError } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', userId)
-      .single();
+      // Fetch profile
+      let profileData = null;
+      for (let i = 0; i < 5; i++) {
+        try {
+          const { data: pData } = await supabase
+            .from('profiles')
+            .select('*')
+            .eq('id', session.user.id)
+            .single();
+          if (pData) {
+            profileData = pData;
+            break;
+          }
+        } catch (_) {}
+        await new Promise((res) => setTimeout(res, 500));
+      }
 
-    if (profileFetchError || !profileData) {
-      throw profileFetchError || new Error('Could not retrieve user profile details.');
-    }
+      if (profileData) {
+        await AsyncStorage.setItem('pooriwala_cached_profile', JSON.stringify(profileData));
+      }
 
-    // 3. Update global stores
-    setProfile(profileData);
-    await AsyncStorage.setItem('pooriwala_cached_profile', JSON.stringify(profileData));
-    setSession(session);
-    setAuthInitialized(true);
+      useAppStore.setState({
+        session: session,
+        profile: profileData || null,
+        authInitialized: true,
+        isPerformingLogin: false
+      });
 
-    // 4. Redirect based on user role
-    if (profileData.role === 'admin') {
-      router.replace('/admin');
-    } else {
-      router.replace('/(tabs)');
+      if (profileData?.role === 'admin') {
+        router.replace('/admin');
+      } else {
+        router.replace('/(tabs)');
+      }
+    } catch (err) {
+      useAppStore.setState({ isPerformingLogin: false });
+      throw err;
     }
   };
 
@@ -112,12 +115,43 @@ export default function AuthCallback() {
 
     const processCallback = async (urlStr: string | null) => {
       if (!urlStr) return;
+
+      const parsed = Linking.parse(urlStr);
+      const queryParamsClean: Record<string, string> = {};
+      if (parsed.queryParams) {
+        Object.entries(parsed.queryParams).forEach(([key, val]) => {
+          if (val) {
+            queryParamsClean[key] = Array.isArray(val) ? val[0] : val;
+          }
+        });
+      }
+
+      const parsedParams = {
+        ...parseUrlParams(urlStr),
+        ...queryParamsClean,
+      };
+
+      const hasAuthData = 
+        parsedParams.code || 
+        parsedParams.access_token || 
+        parsedParams.refresh_token || 
+        parsedParams.error ||
+        parsedParams.error_description;
+
+      // Refined check: Only process URLs containing active auth data
+      if (!hasAuthData) {
+        console.log('[AuthCallback] No auth data found in URL, ignoring processing:', urlStr);
+        // Fallback to check if a session is already active in Supabase client
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session) {
+          await handleSessionHydration(session);
+        }
+        return;
+      }
+
       console.log('[AuthCallback] Processing incoming URL:', urlStr);
 
       try {
-        const parsedParams = parseUrlParams(urlStr);
-        console.log('[AuthCallback] Parsed URL parameters:', parsedParams);
-
         if (parsedParams.error_description || parsedParams.error) {
           throw new Error(parsedParams.error_description || parsedParams.error || 'Verification failed.');
         }
@@ -167,17 +201,25 @@ export default function AuthCallback() {
       }
     };
 
-    // Attempt processing the link
     const run = async () => {
-      // 1. Try to get the initial URL (if app was launched from a cold start)
       const initialUrl = await Linking.getInitialURL();
       if (initialUrl && active) {
         await processCallback(initialUrl);
       } else if (url && active) {
-        // 2. Try the current link (from state listener)
         await processCallback(url);
       } else {
-        // If no link is available yet, wait a moment and check active session
+        // If no link is available yet, check active session immediately
+        try {
+          const { data: { session } } = await supabase.auth.getSession();
+          if (session && active) {
+            await handleSessionHydration(session);
+            return;
+          }
+        } catch (e) {
+          console.warn('[AuthCallback] Immediate session check failed:', e);
+        }
+
+        // Wait a short moment to let background auth process
         setTimeout(async () => {
           if (!active) return;
           try {
@@ -192,7 +234,7 @@ export default function AuthCallback() {
             setErrorMsg('Failed to establish verification session.');
             setLoading(false);
           }
-        }, 3000);
+        }, 1500);
       }
     };
 

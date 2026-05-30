@@ -23,6 +23,7 @@ import { Colors, Radius, Spacing } from '../lib/theme';
 import { supabase } from '../lib/supabase';
 import { Order, MenuItem, Category } from '../lib/types';
 import { useAppStore } from '../lib/store';
+import { handleLogout as authSessionLogout } from '../lib/auth-session';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 
@@ -1426,7 +1427,7 @@ export default function AdminScreen() {
                 text: 'Sign Out',
                 style: 'destructive',
                 onPress: async () => {
-                  await supabase.auth.signOut();
+                  await authSessionLogout();
                   router.replace('/');
                 }
               }

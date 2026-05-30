@@ -17,7 +17,22 @@ import { useRouter } from 'expo-router';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Colors, Radius, Spacing } from '../lib/theme';
 import { supabase } from '../lib/supabase';
+import { signInWithGoogle } from '../lib/google-auth';
+import {
+  checkActiveSessionBeforeLogin,
+  revokeAllUserSessions,
+  activateUserSession,
+} from '../lib/auth-session';
 import * as Linking from 'expo-linking';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useAppStore } from '../lib/store';
+import {
+  validateFullName,
+  validateEmail,
+  validatePhone,
+  validatePassword,
+  sanitizeText,
+} from '../lib/validation';
 
 export default function SignupScreen() {
   const router = useRouter();
@@ -32,11 +47,105 @@ export default function SignupScreen() {
   const [loading, setLoading] = useState(false);
   const [focusedField, setFocusedField] = useState<string | null>(null);
 
+  // Validation errors
+  const [fullNameError, setFullNameError] = useState<string | null>(null);
+  const [emailError, setEmailError] = useState<string | null>(null);
+  const [phoneError, setPhoneError] = useState<string | null>(null);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+
+  // Client-side bot protection states
+  const [botHoneypot, setBotHoneypot] = useState('');
+  const [mountTime] = useState(Date.now());
+
+  // Live input handlers
+  const handleFullNameChange = (val: string) => {
+    setFullName(val);
+    if (fullNameError) {
+      const res = validateFullName(val);
+      setFullNameError(res.isValid ? null : res.error || null);
+    }
+  };
+
+  const handleEmailChange = (val: string) => {
+    setEmail(val);
+    if (emailError) {
+      const res = validateEmail(val);
+      setEmailError(res.isValid ? null : res.error || null);
+    }
+  };
+
+  const handlePhoneChange = (val: string) => {
+    setPhone(val);
+    if (phoneError) {
+      const res = validatePhone(val);
+      setPhoneError(res.isValid ? null : res.error || null);
+    }
+  };
+
+  const handlePasswordChange = (val: string) => {
+    setPassword(val);
+    if (passwordError) {
+      const res = validatePassword(val);
+      setPasswordError(res.isValid ? null : res.error || null);
+    }
+  };
+
+  // Blur validation handlers
+  const handleFullNameBlur = () => {
+    setFocusedField(null);
+    const res = validateFullName(fullName);
+    setFullNameError(res.isValid ? null : res.error || null);
+  };
+
+  const handleEmailBlur = () => {
+    setFocusedField(null);
+    const res = validateEmail(email);
+    setEmailError(res.isValid ? null : res.error || null);
+  };
+
+  const handlePhoneBlur = () => {
+    setFocusedField(null);
+    const res = validatePhone(phone);
+    setPhoneError(res.isValid ? null : res.error || null);
+  };
+
+  const handlePasswordBlur = () => {
+    setFocusedField(null);
+    const res = validatePassword(password);
+    setPasswordError(res.isValid ? null : res.error || null);
+  };
+
   const handleSignup = async () => {
-    if (!fullName || !email || !phone || !password) {
-      Alert.alert('Error', 'Please fill in all fields');
+    // 1. Bot check
+    if (botHoneypot) {
+      Alert.alert('Error', 'Suspicious activity detected.');
       return;
     }
+    if (Date.now() - mountTime < 1500) {
+      Alert.alert('Error', 'Please fill out the form naturally.');
+      return;
+    }
+
+    // 2. Sanitize inputs
+    const sanitizedName = sanitizeText(fullName);
+    const sanitizedEmail = email.trim().toLowerCase();
+    const sanitizedPhone = phone.replace(/\D/g, '');
+
+    // 3. Validation
+    const nameVal = validateFullName(sanitizedName);
+    const emailVal = validateEmail(sanitizedEmail);
+    const phoneVal = validatePhone(phone); // check original phone text or sanitized
+    const passVal = validatePassword(password);
+
+    setFullNameError(nameVal.isValid ? null : nameVal.error || null);
+    setEmailError(emailVal.isValid ? null : emailVal.error || null);
+    setPhoneError(phoneVal.isValid ? null : phoneVal.error || null);
+    setPasswordError(passVal.isValid ? null : passVal.error || null);
+
+    if (!nameVal.isValid || !emailVal.isValid || !phoneVal.isValid || !passVal.isValid) {
+      return;
+    }
+
     if (!termsAccepted) {
       Alert.alert(
         'Terms & Conditions',
@@ -44,27 +153,190 @@ export default function SignupScreen() {
       );
       return;
     }
+
     setLoading(true);
     try {
+      // Check if email or mobile number already exists
+      const { data: existCheck, error: checkError } = await supabase.rpc('check_user_exists', {
+        p_email: sanitizedEmail,
+        p_phone: sanitizedPhone,
+      });
+
+      if (checkError) {
+        console.error('[Signup] check_user_exists error:', checkError);
+      } else {
+        const result = existCheck?.[0];
+        if (result) {
+          let hasError = false;
+          if (result.email_exists) {
+            setEmailError('Email already registered');
+            hasError = true;
+          }
+          if (result.phone_exists) {
+            setPhoneError('Mobile number already in use');
+            hasError = true;
+          }
+          if (hasError) {
+            setLoading(false);
+            return;
+          }
+        }
+      }
+
       const redirectTo = Linking.createURL('auth-callback');
       console.log('[Signup] Using email confirmation redirect URL:', redirectTo);
 
-      const { error } = await supabase.auth.signUp({
-        email,
+      const { data, error } = await supabase.auth.signUp({
+        email: sanitizedEmail,
         password,
         options: {
-          data: { full_name: fullName, phone },
+          data: { full_name: sanitizedName, phone: sanitizedPhone },
           emailRedirectTo: redirectTo,
         },
       });
       if (error) throw error;
-      Alert.alert(
-        'Account Created! 🎉',
-        'Verification link has been sent to your email. Please click it to confirm your account and log in automatically.',
-        [{ text: 'OK', onPress: () => router.replace('/welcome') }]
-      );
+
+      if (data?.session) {
+        if (data.user) {
+          const newToken = `${data.user.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+          await activateUserSession(data.user.id, newToken);
+          await AsyncStorage.setItem('pooriwala_session_token', newToken);
+
+          let profileData = null;
+          for (let i = 0; i < 5; i++) {
+            try {
+              const { data: pData } = await supabase
+                .from('profiles')
+                .select('*')
+                .eq('id', data.user.id)
+                .single();
+              if (pData) {
+                profileData = pData;
+                break;
+              }
+            } catch (_) {}
+            await new Promise((res) => setTimeout(res, 500));
+          }
+
+          if (profileData) {
+            await AsyncStorage.setItem('pooriwala_cached_profile', JSON.stringify(profileData));
+          }
+
+          useAppStore.setState({
+            session: data.session,
+            profile: profileData || null,
+            authInitialized: true,
+            isPerformingLogin: false
+          });
+
+          Alert.alert(
+            'Welcome to Pooriwala! 🎉',
+            'Your account has been created successfully.',
+            [{ text: 'Start Ordering', onPress: () => router.replace('/(tabs)') }]
+          );
+        }
+      } else {
+        // Verification email required
+        Alert.alert(
+          'Account Created! 🎉',
+          'Verification link has been sent to your email. Please click it to confirm your account and log in automatically.',
+          [{ text: 'OK', onPress: () => router.replace('/welcome') }]
+        );
+      }
     } catch (error: any) {
       Alert.alert('Signup Failed', error.message);
+    }
+    setLoading(false);
+  };
+
+  const handleGoogleLogin = async () => {
+    setLoading(true);
+    try {
+      const { idToken, email, error } = await signInWithGoogle();
+      if (error) {
+        if (error.message && !error.message.includes('cancel') && !error.message.includes('canceled')) {
+          Alert.alert('Google Sign-In Error', error.message);
+        }
+        setLoading(false);
+        return;
+      }
+
+      if (!idToken || !email) {
+        throw new Error('Google Sign-In succeeded, but missing email or ID token.');
+      }
+
+      // Block layout level validations
+      useAppStore.setState({ isPerformingLogin: true });
+
+      // Check session BEFORE Supabase authentication
+      const { hasActive } = await checkActiveSessionBeforeLogin(email, null);
+
+      if (hasActive) {
+        const continueLogin = await useAppStore.getState().showSessionConflict();
+        if (!continueLogin) {
+          useAppStore.setState({ isPerformingLogin: false });
+          setLoading(false);
+          return;
+        }
+
+        // Revoke old sessions first
+        await revokeAllUserSessions(email, null);
+      }
+
+      // Authenticate in Supabase
+      const { data, error: authError } = await supabase.auth.signInWithIdToken({
+        provider: 'google',
+        token: idToken,
+      });
+
+      if (authError) {
+        useAppStore.setState({ isPerformingLogin: false });
+        throw authError;
+      }
+
+      if (data.user && data.session) {
+        // Generate and activate session
+        const newToken = `${data.user.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        await activateUserSession(data.user.id, newToken);
+        await AsyncStorage.setItem('pooriwala_session_token', newToken);
+
+        // Fetch profile
+        let profileData = null;
+        for (let i = 0; i < 5; i++) {
+          try {
+            const { data: pData } = await supabase
+              .from('profiles')
+              .select('*')
+              .eq('id', data.user.id)
+              .single();
+            if (pData) {
+              profileData = pData;
+              break;
+            }
+          } catch (_) {}
+          await new Promise((res) => setTimeout(res, 500));
+        }
+
+        if (profileData) {
+          await AsyncStorage.setItem('pooriwala_cached_profile', JSON.stringify(profileData));
+        }
+
+        useAppStore.setState({
+          session: data.session,
+          profile: profileData || null,
+          authInitialized: true,
+          isPerformingLogin: false
+        });
+
+        if (profileData?.role === 'admin') {
+          router.replace('/admin');
+        } else {
+          router.replace('/(tabs)');
+        }
+      }
+    } catch (err: any) {
+      useAppStore.setState({ isPerformingLogin: false });
+      Alert.alert('Google Sign-In Failed', err.message || 'An error occurred during authentication.');
     }
     setLoading(false);
   };
@@ -113,12 +385,23 @@ export default function SignupScreen() {
             </Text>
           </View>
 
+          {/* Honeypot field (hidden from real users but visible to bots/autofill) */}
+          <TextInput
+            style={{ position: 'absolute', width: 0, height: 0, opacity: 0 }}
+            value={botHoneypot}
+            onChangeText={setBotHoneypot}
+            tabIndex={-1}
+            autoComplete="off"
+          />
+
           {/* Full Name */}
           <Text style={styles.inputLabel}>Full Name</Text>
           <View
             style={[
               styles.inputContainer,
               focusedField === 'fullName' && styles.inputContainerFocused,
+              fullNameError ? styles.inputContainerError : null,
+              fullNameError ? { marginBottom: Spacing.sm } : null,
             ]}
           >
             <Text style={styles.inputIcon}>👤</Text>
@@ -127,11 +410,16 @@ export default function SignupScreen() {
               placeholder="Rahul Sharma"
               placeholderTextColor={Colors.outline}
               value={fullName}
-              onChangeText={setFullName}
+              onChangeText={handleFullNameChange}
               onFocus={() => setFocusedField('fullName')}
-              onBlur={() => setFocusedField(null)}
+              onBlur={handleFullNameBlur}
             />
           </View>
+          {fullNameError ? (
+            <Text style={styles.errorText}>{fullNameError}</Text>
+          ) : (
+            <Text style={styles.hintText}>At least 2 characters. Only letters, spaces, hyphens, and apostrophes.</Text>
+          )}
 
           {/* Email Address */}
           <Text style={styles.inputLabel}>Email Address</Text>
@@ -139,6 +427,8 @@ export default function SignupScreen() {
             style={[
               styles.inputContainer,
               focusedField === 'email' && styles.inputContainerFocused,
+              emailError ? styles.inputContainerError : null,
+              emailError ? { marginBottom: Spacing.sm } : null,
             ]}
           >
             <Text style={styles.inputIcon}>✉️</Text>
@@ -147,13 +437,18 @@ export default function SignupScreen() {
               placeholder="rahul@example.com"
               placeholderTextColor={Colors.outline}
               value={email}
-              onChangeText={setEmail}
+              onChangeText={handleEmailChange}
               keyboardType="email-address"
               autoCapitalize="none"
               onFocus={() => setFocusedField('email')}
-              onBlur={() => setFocusedField(null)}
+              onBlur={handleEmailBlur}
             />
           </View>
+          {emailError ? (
+            <Text style={styles.errorText}>{emailError}</Text>
+          ) : (
+            <Text style={styles.hintText}>Must be a valid email address (e.g., name@domain.com).</Text>
+          )}
 
           {/* Mobile Number */}
           <Text style={styles.inputLabel}>Mobile Number</Text>
@@ -161,6 +456,8 @@ export default function SignupScreen() {
             style={[
               styles.inputContainer,
               focusedField === 'phone' && styles.inputContainerFocused,
+              phoneError ? styles.inputContainerError : null,
+              phoneError ? { marginBottom: Spacing.sm } : null,
             ]}
           >
             <Text style={styles.inputIcon}>📞</Text>
@@ -169,12 +466,17 @@ export default function SignupScreen() {
               placeholder="+91 98765 43210"
               placeholderTextColor={Colors.outline}
               value={phone}
-              onChangeText={setPhone}
+              onChangeText={handlePhoneChange}
               keyboardType="phone-pad"
               onFocus={() => setFocusedField('phone')}
-              onBlur={() => setFocusedField(null)}
+              onBlur={handlePhoneBlur}
             />
           </View>
+          {phoneError ? (
+            <Text style={styles.errorText}>{phoneError}</Text>
+          ) : (
+            <Text style={styles.hintText}>Must be a valid 10-digit mobile number.</Text>
+          )}
 
           {/* Password */}
           <Text style={styles.inputLabel}>Password</Text>
@@ -182,6 +484,8 @@ export default function SignupScreen() {
             style={[
               styles.inputContainer,
               focusedField === 'password' && styles.inputContainerFocused,
+              passwordError ? styles.inputContainerError : null,
+              passwordError ? { marginBottom: Spacing.sm } : null,
             ]}
           >
             <Text style={styles.inputIcon}>🔒</Text>
@@ -190,10 +494,10 @@ export default function SignupScreen() {
               placeholder="••••••••"
               placeholderTextColor={Colors.outline}
               value={password}
-              onChangeText={setPassword}
+              onChangeText={handlePasswordChange}
               secureTextEntry={!showPassword}
               onFocus={() => setFocusedField('password')}
-              onBlur={() => setFocusedField(null)}
+              onBlur={handlePasswordBlur}
             />
             <TouchableOpacity
               style={styles.passwordToggleBtn}
@@ -204,6 +508,54 @@ export default function SignupScreen() {
                 {showPassword ? '👁️' : '🙈'}
               </Text>
             </TouchableOpacity>
+          </View>
+          {passwordError ? (
+            <Text style={styles.errorText}>{passwordError}</Text>
+          ) : null}
+
+          {/* Password Requirements Checklist */}
+          <View style={styles.requirementsContainer}>
+            <Text style={styles.requirementsTitle}>Password Requirements:</Text>
+            <View style={styles.requirementRow}>
+              <Text style={[styles.requirementDot, password.length >= 8 ? styles.requirementDotSuccess : styles.requirementDotFail]}>
+                {password.length >= 8 ? '✓' : '•'}
+              </Text>
+              <Text style={[styles.requirementText, password.length >= 8 ? styles.requirementTextSuccess : styles.requirementTextFail]}>
+                At least 8 characters
+              </Text>
+            </View>
+            <View style={styles.requirementRow}>
+              <Text style={[styles.requirementDot, /[A-Z]/.test(password) ? styles.requirementDotSuccess : styles.requirementDotFail]}>
+                {/[A-Z]/.test(password) ? '✓' : '•'}
+              </Text>
+              <Text style={[styles.requirementText, /[A-Z]/.test(password) ? styles.requirementTextSuccess : styles.requirementTextFail]}>
+                At least one uppercase letter (A-Z)
+              </Text>
+            </View>
+            <View style={styles.requirementRow}>
+              <Text style={[styles.requirementDot, /[a-z]/.test(password) ? styles.requirementDotSuccess : styles.requirementDotFail]}>
+                {/[a-z]/.test(password) ? '✓' : '•'}
+              </Text>
+              <Text style={[styles.requirementText, /[a-z]/.test(password) ? styles.requirementTextSuccess : styles.requirementTextFail]}>
+                At least one lowercase letter (a-z)
+              </Text>
+            </View>
+            <View style={styles.requirementRow}>
+              <Text style={[styles.requirementDot, /[0-9]/.test(password) ? styles.requirementDotSuccess : styles.requirementDotFail]}>
+                {/[0-9]/.test(password) ? '✓' : '•'}
+              </Text>
+              <Text style={[styles.requirementText, /[0-9]/.test(password) ? styles.requirementTextSuccess : styles.requirementTextFail]}>
+                At least one number (0-9)
+              </Text>
+            </View>
+            <View style={styles.requirementRow}>
+              <Text style={[styles.requirementDot, /[^A-Za-z0-9]/.test(password) ? styles.requirementDotSuccess : styles.requirementDotFail]}>
+                {/[^A-Za-z0-9]/.test(password) ? '✓' : '•'}
+              </Text>
+              <Text style={[styles.requirementText, /[^A-Za-z0-9]/.test(password) ? styles.requirementTextSuccess : styles.requirementTextFail]}>
+                At least one special character
+              </Text>
+            </View>
           </View>
 
           {/* Terms & Conditions */}
@@ -248,12 +600,8 @@ export default function SignupScreen() {
             <TouchableOpacity
               style={styles.socialBtn}
               activeOpacity={0.8}
-              onPress={() =>
-                Alert.alert(
-                  'Google Login',
-                  'Google authentication will be available in the production build.'
-                )
-              }
+              onPress={handleGoogleLogin}
+              disabled={loading}
             >
               <Text style={styles.socialIcon}>🌐</Text>
               <Text style={styles.socialBtnText}>Google</Text>
@@ -511,5 +859,67 @@ const styles = StyleSheet.create({
   switchLinkText: {
     fontSize: 14,
     color: Colors.onSurfaceVariant,
+  },
+  inputContainerError: {
+    borderColor: Colors.error,
+    borderWidth: 1.5,
+  },
+  errorText: {
+    color: Colors.error,
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: -Spacing.md + 2,
+    marginBottom: Spacing.md,
+    paddingLeft: Spacing.sm,
+  },
+  requirementsContainer: {
+    width: '100%',
+    backgroundColor: '#F5ECE7',
+    borderRadius: 12,
+    padding: Spacing.md,
+    marginBottom: Spacing.md,
+    borderWidth: 1,
+    borderColor: Colors.surfaceContainerHighest,
+  },
+  requirementsTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: Colors.onSurface,
+    marginBottom: Spacing.xs,
+  },
+  requirementRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginVertical: 2,
+  },
+  requirementDot: {
+    fontSize: 14,
+    marginRight: Spacing.xs,
+    width: 14,
+    textAlign: 'center',
+  },
+  requirementDotSuccess: {
+    color: Colors.success,
+    fontWeight: 'bold',
+  },
+  requirementDotFail: {
+    color: Colors.outline,
+  },
+  requirementText: {
+    fontSize: 12,
+  },
+  requirementTextSuccess: {
+    color: Colors.onSurfaceVariant,
+  },
+  requirementTextFail: {
+    color: Colors.outline,
+  },
+  hintText: {
+    color: Colors.outline,
+    fontSize: 11,
+    marginTop: -Spacing.sm + 2,
+    marginBottom: Spacing.sm,
+    paddingLeft: Spacing.sm,
+    opacity: 0.85,
   },
 });

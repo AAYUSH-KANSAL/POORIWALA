@@ -7,6 +7,7 @@ interface AppState {
   session: Session | null | undefined;
   profile: Profile | null;
   authInitialized: boolean;
+  isPerformingLogin: boolean;
   setSession: (session: Session | null | undefined) => void;
   setProfile: (profile: Profile | null) => void;
   setAuthInitialized: (initialized: boolean) => void;
@@ -22,6 +23,11 @@ interface AppState {
   getDeliveryCharge: () => number;
   getPackagingCharge: () => number;
   getGrandTotal: () => number;
+
+  // Session Conflict Modal State
+  sessionConflictVisible: boolean;
+  sessionConflictResolve: ((continueSession: boolean) => void) | null;
+  showSessionConflict: () => Promise<boolean>;
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -29,6 +35,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   session: undefined,
   profile: null,
   authInitialized: false,
+  isPerformingLogin: false,
   setSession: (session) => set({ session }),
   setProfile: (profile) => set({ profile }),
   setAuthInitialized: (authInitialized) => set({ authInitialized }),
@@ -96,5 +103,19 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   getGrandTotal: () => {
     return get().getCartTotal() + get().getDeliveryCharge() + get().getPackagingCharge();
+  },
+
+  sessionConflictVisible: false,
+  sessionConflictResolve: null,
+  showSessionConflict: () => {
+    return new Promise<boolean>((resolve) => {
+      set({
+        sessionConflictVisible: true,
+        sessionConflictResolve: (continueSession: boolean) => {
+          set({ sessionConflictVisible: false, sessionConflictResolve: null });
+          resolve(continueSession);
+        }
+      });
+    });
   },
 }));

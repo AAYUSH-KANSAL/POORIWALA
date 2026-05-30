@@ -17,6 +17,7 @@ import { useRouter } from 'expo-router';
 import { Colors, Radius, Spacing } from '../../lib/theme';
 import { useAppStore } from '../../lib/store';
 import { supabase } from '../../lib/supabase';
+import { handleLogout as authSessionLogout } from '../../lib/auth-session';
 
 export default function ProfileScreen() {
   const session = useAppStore((s) => s.session);
@@ -201,7 +202,7 @@ export default function ProfileScreen() {
         text: 'Logout',
         style: 'destructive',
         onPress: async () => {
-          await supabase.auth.signOut();
+          await authSessionLogout();
         },
       },
     ]);

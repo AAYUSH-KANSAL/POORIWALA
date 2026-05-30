@@ -27,8 +27,20 @@ import Animated, {
 import { Colors, Radius, Spacing, Fonts } from '../lib/theme';
 import { useAppStore } from '../lib/store';
 import { supabase } from '../lib/supabase';
+import { signInWithGoogle } from '../lib/google-auth';
+import {
+  checkActiveSessionBeforeLogin,
+  revokeAllUserSessions,
+  activateUserSession,
+} from '../lib/auth-session';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { LinearGradient } from 'expo-linear-gradient';
+import {
+  validateEmail,
+  validatePhone,
+  isPhoneInput,
+  sanitizeText,
+} from '../lib/validation';
 
 const { width, height } = Dimensions.get('window');
 const isLargeScreen = width > 768;
@@ -53,6 +65,42 @@ export default function WelcomeScreen() {
   const [focusedField, setFocusedField] = useState<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [termsAccepted, setTermsAccepted] = useState(false);
+
+  // Validation errors
+  const [emailError, setEmailError] = useState<string | null>(null);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+
+  // Client-side bot protection states
+  const [botHoneypot, setBotHoneypot] = useState('');
+  const [panelOpenTime, setPanelOpenTime] = useState(0);
+
+  // Live input handlers
+  const handleEmailChange = (val: string) => {
+    setEmail(val);
+    if (emailError) {
+      const res = validateEmail(val);
+      setEmailError(res.isValid ? null : res.error || null);
+    }
+  };
+
+  const handlePasswordChange = (val: string) => {
+    setPassword(val);
+    if (passwordError) {
+      setPasswordError(val ? null : 'Password is required.');
+    }
+  };
+
+  // Blur validation handlers
+  const handleEmailBlur = () => {
+    setFocusedField(null);
+    const res = validateEmail(email);
+    setEmailError(res.isValid ? null : res.error || null);
+  };
+
+  const handlePasswordBlur = () => {
+    setFocusedField(null);
+    setPasswordError(password ? null : 'Password is required.');
+  };
 
   // Mount animations shared values
   const heroOpacity = useSharedValue(0);
@@ -86,6 +134,11 @@ export default function WelcomeScreen() {
   const openAuthPanel = (mode: 'login' | 'signup' = 'login') => {
     setAuthMode(mode);
     setPanelVisible(true);
+    setPanelOpenTime(Date.now());
+    // Clear validation state on panel open
+    setEmailError(null);
+    setPasswordError(null);
+    setBotHoneypot('');
     panelY.value = withSpring(0, {
       damping: 14,
       stiffness: 90,
@@ -106,66 +159,312 @@ export default function WelcomeScreen() {
   };
 
   const handleAuth = async () => {
-    if (!email || !password) {
-      Alert.alert('Error', 'Please fill in email and password');
+    // 1. Bot check
+    if (botHoneypot) {
+      Alert.alert('Error', 'Suspicious activity detected.');
       return;
     }
-    if (authMode === 'signup') {
-      if (!fullName || !phone) {
-        Alert.alert('Error', 'Please fill in all fields');
+    if (Date.now() - panelOpenTime < 1000) {
+      Alert.alert('Error', 'Please fill out the form naturally.');
+      return;
+    }
+
+    // 2. Sanitize and Validate
+    const inputVal = email.trim();
+    const isPhone = isPhoneInput(inputVal);
+    const passwordOk = !!password;
+
+    let sanitizedEmail = '';
+    let sanitizedPhone = '';
+
+    if (isPhone) {
+      sanitizedPhone = inputVal.replace(/\D/g, '');
+      const phoneVal = validatePhone(inputVal);
+      setEmailError(phoneVal.isValid ? null : phoneVal.error || null);
+      setPasswordError(passwordOk ? null : 'Password is required.');
+
+      if (!phoneVal.isValid || !passwordOk) {
         return;
       }
-      if (!termsAccepted) {
-        Alert.alert('Terms & Conditions', 'Please agree to the Terms & Conditions and Privacy Policy to create an account.');
+    } else {
+      sanitizedEmail = inputVal.toLowerCase();
+      const emailVal = validateEmail(sanitizedEmail);
+      setEmailError(emailVal.isValid ? null : emailVal.error || null);
+      setPasswordError(passwordOk ? null : 'Password is required.');
+
+      if (!emailVal.isValid || !passwordOk) {
         return;
       }
     }
+
     setLoading(true);
     try {
       if (authMode === 'signup') {
-        const { error } = await supabase.auth.signUp({
-          email,
+        const { data, error } = await supabase.auth.signUp({
+          email: sanitizedEmail,
           password,
           options: {
-            data: { full_name: fullName, phone },
+            data: { full_name: fullName, phone: sanitizedPhone },
           },
         });
         if (error) throw error;
         closeAuthPanel();
+
+        if (data?.session) {
+          // Auto-logged in! Let's generate a session token & fetch the profile immediately
+          if (data.user) {
+            const newToken = `${data.user.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+            await activateUserSession(data.user.id, newToken);
+            await AsyncStorage.setItem('pooriwala_session_token', newToken);
+
+            // Fetch profile (trigger might have slight delay)
+            let profileData = null;
+            for (let i = 0; i < 5; i++) {
+              try {
+                const { data: pData } = await supabase
+                  .from('profiles')
+                  .select('*')
+                  .eq('id', data.user.id)
+                  .single();
+                if (pData) {
+                  profileData = pData;
+                  break;
+                }
+              } catch (_) {}
+              await new Promise((res) => setTimeout(res, 500));
+            }
+
+            if (profileData) {
+              await AsyncStorage.setItem('pooriwala_cached_profile', JSON.stringify(profileData));
+              useAppStore.setState({
+                session: data.session,
+                profile: profileData,
+                authInitialized: true
+              });
+            } else {
+              useAppStore.setState({
+                session: data.session,
+                profile: null,
+                authInitialized: true
+              });
+            }
+          }
+
+          Alert.alert(
+            'Welcome to Pooriwala! 🎉',
+            'Your account has been created successfully.',
+            [{ text: 'Start Ordering', onPress: () => router.replace('/(tabs)') }]
+          );
+        } else {
+          Alert.alert(
+            'Account Created! 🎉',
+            'Verification link has been sent to your email. Please click it to confirm your account and log in automatically.',
+            [{ text: 'OK' }]
+          );
+        }
       } else {
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email,
-          password,
+        // Check if user/account is registered
+        const { data: existCheck, error: checkError } = await supabase.rpc('check_user_exists', {
+          p_email: sanitizedEmail,
+          p_phone: sanitizedPhone,
         });
-        if (error) throw error;
+
+        if (checkError) {
+          console.error('[SignIn] check_user_exists error:', checkError);
+        } else {
+          const result = existCheck?.[0];
+          if (result) {
+            if (isPhone && !result.phone_exists) {
+              setEmailError('Mobile number not registered');
+              setLoading(false);
+              return;
+            }
+            if (!isPhone && !result.email_exists) {
+              setEmailError('Email not registered');
+              setLoading(false);
+              return;
+            }
+          }
+        }
+
+        // Set isPerformingLogin flag to block background layout validations
+        useAppStore.setState({ isPerformingLogin: true });
+
+        // Check for active session BEFORE authentication
+        const { hasActive } = await checkActiveSessionBeforeLogin(
+          isPhone ? null : sanitizedEmail,
+          isPhone ? sanitizedPhone : null
+        );
+
+        if (hasActive) {
+          const continueLogin = await useAppStore.getState().showSessionConflict();
+          if (!continueLogin) {
+            useAppStore.setState({ isPerformingLogin: false });
+            setLoading(false);
+            return;
+          }
+
+          // Revoke old sessions first
+          await revokeAllUserSessions(
+            isPhone ? null : sanitizedEmail,
+            isPhone ? sanitizedPhone : null
+          );
+        }
+
+        // Authenticate
+        const { data, error } = isPhone
+          ? await supabase.auth.signInWithPassword({ phone: sanitizedPhone, password })
+          : await supabase.auth.signInWithPassword({ email: sanitizedEmail, password });
+
+        if (error) {
+          useAppStore.setState({ isPerformingLogin: false });
+          // If login failed, it must be because of incorrect password
+          if (error.message.includes('credentials') || error.message.includes('password') || error.message.includes('Invalid')) {
+            setPasswordError('Incorrect password. Please try again.');
+            setLoading(false);
+            return;
+          }
+          throw error;
+        }
 
         if (data.user && data.session) {
-          // --- Single-session enforcement ---
-          // Generate a fresh token, overwrite any existing session on other devices
+          // Generate & Activate the session
           const newToken = `${data.user.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-          await supabase
-            .from('profiles')
-            .update({ session_token: newToken, last_login_at: new Date().toISOString() })
-            .eq('id', data.user.id);
+          await activateUserSession(data.user.id, newToken);
           await AsyncStorage.setItem('pooriwala_session_token', newToken);
 
-          // Fetch full profile immediately
-          const { data: profileData } = await supabase
-            .from('profiles')
-            .select('*')
-            .eq('id', data.user.id)
-            .single();
-          
+          // Fetch profile
+          let profileData = null;
+          for (let i = 0; i < 5; i++) {
+            try {
+              const { data: pData } = await supabase
+                .from('profiles')
+                .select('*')
+                .eq('id', data.user.id)
+                .single();
+              if (pData) {
+                profileData = pData;
+                break;
+              }
+            } catch (_) {}
+            await new Promise((res) => setTimeout(res, 500));
+          }
+
           if (profileData) {
-            setProfile(profileData);
             await AsyncStorage.setItem('pooriwala_cached_profile', JSON.stringify(profileData));
           }
-          setSession(data.session);
+
+          useAppStore.setState({
+            session: data.session,
+            profile: profileData || null,
+            authInitialized: true,
+            isPerformingLogin: false
+          });
+
+          closeAuthPanel();
+          if (profileData?.role === 'admin') {
+            router.replace('/admin');
+          } else {
+            router.replace('/(tabs)');
+          }
         }
-        closeAuthPanel();
       }
     } catch (error: any) {
+      useAppStore.setState({ isPerformingLogin: false });
       Alert.alert('Authentication Failed', error.message);
+    }
+    setLoading(false);
+  };
+
+  const handleGoogleLogin = async () => {
+    setLoading(true);
+    try {
+      const { idToken, email, error } = await signInWithGoogle();
+      if (error) {
+        if (error.message && !error.message.includes('cancel') && !error.message.includes('canceled')) {
+          Alert.alert('Google Sign-In Error', error.message);
+        }
+        setLoading(false);
+        return;
+      }
+
+      if (!idToken || !email) {
+        throw new Error('Google Sign-In succeeded, but missing email or ID token.');
+      }
+
+      // Block layout level validations
+      useAppStore.setState({ isPerformingLogin: true });
+
+      // Check session BEFORE Supabase authentication
+      const { hasActive } = await checkActiveSessionBeforeLogin(email, null);
+
+      if (hasActive) {
+        const continueLogin = await useAppStore.getState().showSessionConflict();
+        if (!continueLogin) {
+          useAppStore.setState({ isPerformingLogin: false });
+          setLoading(false);
+          return;
+        }
+
+        // Revoke old sessions first
+        await revokeAllUserSessions(email, null);
+      }
+
+      // Authenticate in Supabase
+      const { data, error: authError } = await supabase.auth.signInWithIdToken({
+        provider: 'google',
+        token: idToken,
+      });
+
+      if (authError) {
+        useAppStore.setState({ isPerformingLogin: false });
+        throw authError;
+      }
+
+      if (data.user && data.session) {
+        // Generate and activate session
+        const newToken = `${data.user.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        await activateUserSession(data.user.id, newToken);
+        await AsyncStorage.setItem('pooriwala_session_token', newToken);
+
+        // Fetch profile
+        let profileData = null;
+        for (let i = 0; i < 5; i++) {
+          try {
+            const { data: pData } = await supabase
+              .from('profiles')
+              .select('*')
+              .eq('id', data.user.id)
+              .single();
+            if (pData) {
+              profileData = pData;
+              break;
+            }
+          } catch (_) {}
+          await new Promise((res) => setTimeout(res, 500));
+        }
+
+        if (profileData) {
+          await AsyncStorage.setItem('pooriwala_cached_profile', JSON.stringify(profileData));
+        }
+
+        useAppStore.setState({
+          session: data.session,
+          profile: profileData || null,
+          authInitialized: true,
+          isPerformingLogin: false
+        });
+
+        closeAuthPanel();
+        if (profileData?.role === 'admin') {
+          router.replace('/admin');
+        } else {
+          router.replace('/(tabs)');
+        }
+      }
+    } catch (err: any) {
+      useAppStore.setState({ isPerformingLogin: false });
+      Alert.alert('Google Sign-In Failed', err.message || 'An error occurred during authentication.');
     }
     setLoading(false);
   };
@@ -418,36 +717,62 @@ export default function WelcomeScreen() {
                       <Text style={styles.stitchSubtitle}>Enter your details to satisfy your cravings.</Text>
                     </View>
 
+                    {/* Honeypot field (hidden from real users but visible to bots/autofill) */}
+                    <TextInput
+                      style={{ position: 'absolute', width: 0, height: 0, opacity: 0 }}
+                      value={botHoneypot}
+                      onChangeText={setBotHoneypot}
+                      tabIndex={-1}
+                      autoComplete="off"
+                    />
+
                     {/* Email Input */}
-                    <Text style={styles.stitchInputLabel}>Email Address</Text>
-                    <View style={[styles.stitchInputContainer, focusedField === 'email' && styles.stitchInputContainerFocused]}>
+                    <Text style={styles.stitchInputLabel}>Email or Mobile Number</Text>
+                    <View
+                      style={[
+                        styles.stitchInputContainer,
+                        focusedField === 'email' && styles.stitchInputContainerFocused,
+                        emailError ? styles.stitchInputContainerError : null,
+                        emailError ? { marginBottom: Spacing.sm } : null,
+                      ]}
+                    >
                       <Text style={styles.stitchInputIcon}>✉️</Text>
                       <TextInput
                         style={styles.stitchTextInput}
-                        placeholder="you@example.com"
+                        placeholder="you@example.com or 9876543210"
                         placeholderTextColor={Colors.outline}
                         value={email}
-                        onChangeText={setEmail}
-                        keyboardType="email-address"
+                        onChangeText={handleEmailChange}
+                        keyboardType="default"
                         autoCapitalize="none"
                         onFocus={() => setFocusedField('email')}
-                        onBlur={() => setFocusedField(null)}
+                        onBlur={handleEmailBlur}
                       />
                     </View>
+                    {emailError ? (
+                      <Text style={styles.stitchErrorText}>{emailError}</Text>
+                    ) : null}
 
                     {/* Password Input */}
                     <Text style={styles.stitchInputLabel}>Password</Text>
-                    <View style={[styles.stitchInputContainer, focusedField === 'password' && styles.stitchInputContainerFocused]}>
+                    <View
+                      style={[
+                        styles.stitchInputContainer,
+                        focusedField === 'password' && styles.stitchInputContainerFocused,
+                        passwordError ? styles.stitchInputContainerError : null,
+                        passwordError ? { marginBottom: Spacing.sm } : null,
+                      ]}
+                    >
                       <Text style={styles.stitchInputIcon}>🔒</Text>
                       <TextInput
                         style={styles.stitchTextInput}
                         placeholder="••••••••"
                         placeholderTextColor={Colors.outline}
                         value={password}
-                        onChangeText={setPassword}
+                        onChangeText={handlePasswordChange}
                         secureTextEntry={!showPassword}
                         onFocus={() => setFocusedField('password')}
-                        onBlur={() => setFocusedField(null)}
+                        onBlur={handlePasswordBlur}
                       />
                       <TouchableOpacity 
                         style={styles.passwordToggleBtn} 
@@ -457,6 +782,9 @@ export default function WelcomeScreen() {
                         <Text style={styles.passwordToggleText}>{showPassword ? '👁️' : '🙈'}</Text>
                       </TouchableOpacity>
                     </View>
+                    {passwordError ? (
+                      <Text style={styles.stitchErrorText}>{passwordError}</Text>
+                    ) : null}
 
                     {/* CTA Button */}
                     <TouchableOpacity
@@ -487,7 +815,8 @@ export default function WelcomeScreen() {
                       <TouchableOpacity 
                         style={styles.stitchSocialBtn} 
                         activeOpacity={0.8}
-                        onPress={() => Alert.alert('Google Login', 'Google authentication will be available in the production build.')}
+                        onPress={handleGoogleLogin}
+                        disabled={loading}
                       >
                         <Text style={styles.socialIcon}>🌐</Text>
                         <Text style={styles.socialBtnText}>Google</Text>
@@ -1099,5 +1428,18 @@ const styles = StyleSheet.create({
   stitchSwitchLinkText: {
     fontSize: 14,
     color: Colors.onSurfaceVariant,
+  },
+  stitchInputContainerError: {
+    borderColor: Colors.error,
+    borderWidth: 1.5,
+  },
+  stitchErrorText: {
+    color: Colors.error,
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: -Spacing.md + 2,
+    marginBottom: Spacing.md,
+    paddingLeft: Spacing.sm,
+    alignSelf: 'flex-start',
   },
 });
